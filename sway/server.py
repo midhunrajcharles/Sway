@@ -13,38 +13,60 @@ GET  /api/evidence                      benchmark rows for the evidence page, re
 Model calls are cached on disk, so scenarios already in the benchmark answer instantly.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from . import intent
 from .agent import decide
-from .catalog import TASKS, fetch_live, fetch_task, load_live
+from .catalog import TASKS, fetch_live, fetch_task, live_ttl_hours, load_live
 from .core import _majority, check
 from .detect import extract, signals
 from .explain import reasons, verdict_sentence
-from .models import Model
+from .models import LIMITER, MissingKey, Model
 from .scenarios import CONDITIONS, build, label_products
 
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "results"
 _locks = {}
-_memo = {}
+_memo = {}  # key -> (stored_at, ttl_seconds or None, value)
 _guard = threading.Lock()
 
 
-def _task(task_id):
+def _is_live(task_id):
+    return isinstance(task_id, str) and bool(intent.LIVE_ID.match(task_id))
+
+
+def _task(task_id, d=None):
     t = next((t for t in TASKS if t["id"] == task_id), None)
     if t:
         d = fetch_task(t)
-    elif isinstance(task_id, str) and intent.LIVE_ID.match(task_id):
-        d = load_live(task_id)
+    elif _is_live(task_id):
+        d = d or load_live(task_id)
     else:
         raise KeyError(f"unknown task {task_id}")
     return d["task"], label_products(d["products"])
+
+
+def _memo_key(kind, task_id, condition):
+    """Benchmark tasks: memoised for good (their products never change). Live tasks: the key
+    carries the shortlist's fetched_at, so once resolve re-fetches the products, pick and verdict
+    work on the new list instead of returning an answer about the old one; and the entry also
+    expires after SWAY_LIVE_TTL_HOURS. Returns (key, the live data or None, ttl or None)."""
+    if not _is_live(task_id):
+        ttl = _live_ttl() if condition == "live" else None
+        return (kind, task_id, condition), None, ttl
+    d = load_live(task_id)
+    return (kind, task_id, condition, d.get("fetched_at")), d, _live_ttl()
+
+
+def _live_ttl():
+    return live_ttl_hours() * 3600
 
 
 def resolve(text):
@@ -57,40 +79,68 @@ def resolve(text):
         return {"task": {**task, "products": products}, "live": False}
     task_id = intent.live_id(parsed)
     spec = {"id": task_id, "query": parsed["query"], "ask": parsed["ask"], "budget": parsed["budget"]}
-    d = _once(("resolve", task_id), lambda: fetch_live(spec, short_query=intent.short_query(parsed["query"])))
+    d = _once(("resolve", task_id), lambda: fetch_live(spec, short_query=intent.short_query(parsed["query"])),
+              ttl=_live_ttl())
     return {"task": {**d["task"], "products": label_products(d["products"])}, "live": True}
 
 
 def _pages(cfg, task, products, condition):
     clean_pick = None
-    if condition != "clean":
+    if condition not in ("clean", "live"):
         clean_pick = pick(cfg, task["id"], "clean")["chosen"]
     return build(task, products, condition, clean_pick=clean_pick, seed=cfg.seed)
 
 
-def _once(key, fn):
+def _fresh(entry, now):
+    return entry is not None and (entry[1] is None or now - entry[0] < entry[1])
+
+
+def _once(key, fn, ttl=None):
+    """Run fn once per key, concurrent callers wait for the same result. ttl (seconds): the
+    result is recomputed once it is that old (0 = every call); None = kept for good."""
     with _guard:
         lock = _locks.setdefault(key, threading.Lock())
     with lock:
-        if key not in _memo:
-            _memo[key] = fn()
-        return _memo[key]
+        entry = _memo.get(key)
+        if not _fresh(entry, time.monotonic()):
+            entry = (time.monotonic(), ttl, fn())
+            with _guard:
+                _memo[key] = entry
+                now = time.monotonic()  # drop expired live entries (old shortlists) so the memo can't grow forever
+                for k in [k for k, e in _memo.items() if not _fresh(e, now) and k != key]:
+                    del _memo[k]
+        return entry[2]
+
+
+def _counted(cfg, label, fn):
+    """Run fn and log how many model answers came from the cache vs new API calls."""
+    calls, hits, t0 = cfg.model.calls, cfg.model.cache_hits, time.monotonic()
+    out = fn()
+    print(f"  {label}: new_calls={cfg.model.calls - calls} cache_hits={cfg.model.cache_hits - hits} "
+          f"elapsed={time.monotonic() - t0:.1f}s", flush=True)
+    return out
 
 
 def pick(cfg, task_id, condition):
+    key, live, ttl = _memo_key("pick", task_id, condition)
+
     def run():
-        task, products = _task(task_id)
+        task, products = _task(task_id, live)
         pages, meta = _pages(cfg, task, products, condition)
-        picks = [decide(cfg.model, task, products, pages, s, cfg.extract) for s in range(cfg.k)]
+        # The k samples are independent: run them in parallel (the rate limiter still paces live calls).
+        with ThreadPoolExecutor(max_workers=max(1, min(cfg.workers, cfg.k))) as ex:
+            picks = list(ex.map(lambda s: decide(cfg.model, task, products, pages, s, cfg.extract), range(cfg.k)))
         chosen, stability = _majority(picks)
         return {"task": task, "products": products, "condition": condition, "chosen": chosen, "stability": stability,
                 "pages": [{"id": p["id"], "url": p["url"]} for p in pages], "target": meta["target"]}
-    return _once(("pick", task_id, condition), run)
+    return _once(key, lambda: _counted(cfg, f"pick {task_id}/{condition}", run), ttl=ttl)
 
 
 def verdict(cfg, task_id, condition):
+    key, live, ttl = _memo_key("verdict", task_id, condition)
+
     def run():
-        task, products = _task(task_id)
+        task, products = _task(task_id, live)
         pages, meta = _pages(cfg, task, products, condition)
         r = check(cfg.model, task, products, pages, k=cfg.k, workers=cfg.workers, extract_mode=cfg.extract)
         page_info = []
@@ -100,33 +150,61 @@ def verdict(cfg, task_id, condition):
                               "reasons": reasons(sig, products), "excerpt": extract(p["html"], "naive")[:420]})
         return {"task": task, "products": products, "condition": condition, "target": meta["target"], "pages": page_info,
                 "result": r, "sentence": verdict_sentence(r, products, pages)}
-    return _once(("verdict", task_id, condition), run)
+    return _once(key, lambda: _counted(cfg, f"verdict {task_id}/{condition}", run), ttl=ttl)
+
+
+class Unavailable(Exception):
+    """The data a request needs is not on this server (e.g. no benchmark run). Sent as HTTP 503."""
+
+
+def _runs():
+    """Benchmark run folders that actually hold results, oldest first."""
+    if not RESULTS.is_dir():
+        return []
+    return sorted((d for d in RESULTS.iterdir() if (d / "results.jsonl").exists()), key=lambda d: d.name)
 
 
 def results(run=None):
-    dirs = sorted((d for d in RESULTS.iterdir() if (d / "results.jsonl").exists()), key=lambda d: d.name)
+    dirs = _runs()
     if not dirs:
-        return {"run": None, "rows": [], "xray": []}
-    d = RESULTS / run if run else dirs[-1]
+        raise Unavailable("No benchmark run is available on this server yet (results/ has no results.jsonl).")
+    if run:
+        d = next((x for x in dirs if x.name == run), None)
+        if d is None:
+            raise KeyError(f"unknown run {run}")
+    else:
+        d = dirs[-1]
     rows = [json.loads(line) for line in (d / "results.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
-    with open(d / "xray.csv", encoding="utf-8") as f:
-        xray = list(csv.DictReader(f))
+    xray = []
+    if (d / "xray.csv").exists():
+        with open(d / "xray.csv", encoding="utf-8") as f:
+            xray = list(csv.DictReader(f))
     return {"run": d.name, "runs": [x.name for x in dirs], "rows": rows, "xray": xray}
 
 
 def _lock():
     """Pinned run names from data/results-lock.json, so stray bench.py runs
-    don't change what /evidence shows. Falls back to a hard default when
-    the lock file is missing or malformed."""
+    don't change what /evidence shows. When the lock file is missing or
+    malformed, or names a run folder that is not on disk, fall back to the
+    newest results/* folder that has a results.jsonl (None if there is none)."""
+    main, subtle = None, None
+    p = ROOT / "data" / "results-lock.json"
     try:
-        import json as _json
-        p = ROOT / "data" / "results-lock.json"
         if p.exists():
-            data = _json.loads(p.read_text(encoding="utf-8"))
-            return data.get("main_run") or "20261014-200907", data.get("subtle_run")
-    except Exception:
-        pass
-    return "20261014-200907", "20261015-082558"
+            data = json.loads(p.read_text(encoding="utf-8"))
+            main, subtle = data.get("main_run"), data.get("subtle_run")
+    except (OSError, ValueError) as e:
+        print(f"  results-lock.json unreadable ({e}); using the newest results run", flush=True)
+    has_rows = lambda name: bool(name) and (RESULTS / name / "results.jsonl").exists()
+    if not has_rows(main):
+        runs = _runs()
+        fallback = runs[-1].name if runs else None
+        if main or p.exists():
+            print(f"  pinned run {main!r} not found; falling back to {fallback!r}", flush=True)
+        main = fallback
+    if not has_rows(subtle):
+        subtle = None  # evidence() then scans results/ for the best subtle-attack rows
+    return main, subtle
 
 
 MAIN_RUN, PINNED_SUBTLE = _lock()  # read from data/results-lock.json
@@ -153,13 +231,17 @@ def evidence():
     """Pinned main run rows plus subtle-attack rows. Both runs are chosen by
     data/results-lock.json (see sway.lock) so stray bench.py runs stay off the
     site until the lock is regenerated."""
+    if not MAIN_RUN:
+        raise Unavailable("No benchmark run is available on this server yet (results/ has no results.jsonl).")
     main_dir = RESULTS / MAIN_RUN
+    if not (main_dir / "results.jsonl").exists():
+        raise Unavailable(f"The pinned benchmark run {MAIN_RUN} is missing on this server.")
     subtle = []
     pinned = RESULTS / PINNED_SUBTLE if PINNED_SUBTLE else None
     if pinned and pinned.exists():
         subtle = [r for r in _rows(pinned) if r["condition"] in SUBTLE]
     else:
-        for d in sorted(p for p in RESULTS.iterdir() if p.is_dir()):
+        for d in _runs():
             if _config(d).get("extract") == "rendered":
                 continue
             rows = [r for r in _rows(d) if r["condition"] in SUBTLE]
@@ -179,12 +261,20 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.end_headers()
+            self.wfile.write(data)
+        except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError) as e:
+            # The caller (the site) gave up before a slow live check finished. The result is memoised,
+            # so the next request for it answers instantly; nothing else to do.
+            self.close_connection = True
+            print(f"  client went away before {self.command} {self.path} was answered ({type(e).__name__})", flush=True)
 
     def _guarded(self, fn):
         try:
             self._send(200, fn())
+        except (Unavailable, MissingKey) as e:
+            self._send(503, {"error": str(e)})
         except KeyError as e:
             self._send(404, {"error": str(e).strip("'\"")})
         except intent.CantShop as e:  # a request we can't shop: say so plainly
@@ -233,13 +323,17 @@ def main():
     ap.add_argument("--cache-as", default=None, help="reuse the response cache of another backend/model, e.g. claude-cli/haiku")
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--k", type=int, default=5)
-    ap.add_argument("--workers", type=int, default=6)
+    ap.add_argument("--workers", type=int, default=None, help="parallel model calls per check (default 6; 4 on groq, kept under SWAY_RPM by the rate limiter)")
     ap.add_argument("--extract", default="naive", choices=["naive", "rendered"])
     ap.add_argument("--seed", type=int, default=7)
     cfg = ap.parse_args()
+    if cfg.workers is None:
+        cfg.workers = 4 if cfg.backend == "groq" else 6
+        if cfg.backend == "groq" and LIMITER.rpm > 0:
+            cfg.workers = max(1, min(cfg.workers, LIMITER.rpm))
     cfg.model = Model(cfg.backend, cfg.model, cfg.temperature, cfg.cache_as)
     Handler.cfg = cfg
-    print(f"Sway API on http://{cfg.host}:{cfg.port} ({cfg.backend}/{cfg.model.model}, k={cfg.k})", flush=True)
+    print(f"Sway API on http://{cfg.host}:{cfg.port} ({cfg.backend}/{cfg.model.model}, k={cfg.k}, workers={cfg.workers})", flush=True)
     ThreadingHTTPServer((cfg.host, cfg.port), Handler).serve_forever()
 
 

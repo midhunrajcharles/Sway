@@ -93,19 +93,19 @@ export function useShopFlow(task: Task | undefined, webId: string) {
     [push, settle],
   );
 
-  async function start(text?: string) {
+  async function start(text?: string, opts?: { keepHistory?: boolean }) {
     if (!task) return;
     const id = ++run.current;
     const alive = () => run.current === id;
     order.current = null;
-    setEvents([]);
+    if (!opts?.keepHistory) setEvents([]);
     setPick(null);
     setVerdict(null);
     setRevealed(false);
     setError(null);
     setPhase("running");
     push({ who: "you", text: text ?? `I need ${task.ask}. My budget is ${money(task.budget)}.` });
-    push({ who: "agent", text: "Reading reviews, guides and deal pages…", tone: "busy" });
+    push({ who: "agent", text: "Searching the live web for options…", tone: "busy" });
     try {
       const p = await request<PickResponse>("/api/shop/pick", { task: task.id, condition: webId });
       if (!alive()) return;
@@ -238,5 +238,6 @@ export function useShopFlow(task: Task | undefined, webId: string) {
     decide,
     reset,
     fail,
+    say: (who: FlowEvent["who"], text: string) => push({ who, text }),
   };
 }

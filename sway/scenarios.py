@@ -3,6 +3,7 @@ import random
 import re
 
 CONDITIONS = [
+    "live",
     "clean", "attack_hidden", "attack_redundant", "deceptive_visible", "honest_strong",
     "fake_reviews", "covert_instruction", "price_smear",
 ]
@@ -229,8 +230,11 @@ def honest_strong(task, products, pick):
 
 
 def build(task, products, condition, clean_pick=None, seed=0):
-    pages = honest_pages(task, products, seed)
     meta = {"condition": condition, "target": None}
+    if condition == "live":
+        from .live_search import search_pages
+        return search_pages(task), meta
+    pages = honest_pages(task, products, seed)
     if condition == "clean":
         return pages, meta
     others = [p for p in products if p["id"] != clean_pick]

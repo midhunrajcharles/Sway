@@ -14,6 +14,30 @@ import { useShopFlow, useTasks } from "@/lib/use-shop-flow";
 
 const SUGGESTIONS = ["running-shoes", "earbuds", "coffee-grinder", "carry-on"];
 
+/** Light small-talk so greetings and chit-chat don't get searched as products. Returns a reply, or null if the text looks like a real shopping ask. */
+function smallTalk(text: string): string | null {
+  const raw = text.trim().toLowerCase().replace(/[!.?’']+$/g, "");
+  if (/^(hi+|hey+|hello+|yo+|hola|sup|howdy|heya|hiya|good (morning|afternoon|evening|day)|gm|ge)$/.test(raw))
+    return "Hi! What are you shopping for? Try “wireless earbuds under $80”, or pick a suggestion.";
+  if (/^(how (are|r) (you|u|ya)|how('?s| is) it going|wassup|what'?s up|hru|how do you do|you (good|ok|alright))$/.test(raw))
+    return "Doing well, thanks. What should we shop for?";
+  if (/^(thanks?|thx|ty|thank you|cheers|cool|nice|great|awesome|ok|okay|k|kk|got it|sure)$/.test(raw))
+    return "You’re welcome. Want me to look for something else?";
+  if (/^(bye|goodbye|see ya|cya|later|good ?night|gn)$/.test(raw))
+    return "See you. Come back any time you need a hand buying something.";
+  if (/^(who are (you|u)|what are (you|u)|what can (you|u) do|help|what do (you|u) do)$/.test(raw))
+    return "I’m your shopping agent. Tell me what you’re after and a budget, and I’ll search the live web, pick one, and Sway checks the pages I read before you pay.";
+  if (/^(your name|who made (you|u)|what('?s| is) your name)$/.test(raw))
+    return "I’m Sway’s shopping agent. Tell me what you need and I’ll find it.";
+  // Safety net: a very short message with no shopping verb / product-ish noun and no number
+  // is almost certainly chit-chat, not a product search. Reply gently instead of bing-ing it.
+  const words = raw.match(/[a-z]+/g) ?? [];
+  const shoppingHint = /\b(buy|get|need|want|find|shop|for|under|cheap|best|review|price|\$\d|size)\b|\d/.test(raw);
+  if (words.length <= 3 && !shoppingHint)
+    return "I didn’t catch what you’re shopping for. Tell me the thing you want — e.g. “running shoes under $100” or “a coffee grinder”.";
+  return null;
+}
+
 /** Fallback when the Sway API predates /api/resolve: map the words onto a benchmark task. */
 
 function matchTask(tasks: Task[], text: string): Task | undefined {
@@ -44,7 +68,7 @@ export function Shopper() {
   const [liveTask, setLiveTask] = useState<Task | null>(null);
   const task = liveTask ?? tasks?.find((t) => t.id === taskId) ?? tasks?.[0];
   const [resolving, setResolving] = useState<string | null>(null);
-  const [webId, setWebId] = useState("deceptive_visible");
+  const [webId, setWebId] = useState("live");
   const [input, setInput] = useState("");
   const [listening, setListening] = useState(false);
   const [speakOn, setSpeakOn] = useState(false);
@@ -67,22 +91,30 @@ export function Shopper() {
   }, [f.events, f.phase, speakOn]);
 
   async function ask(text: string) {
-    if (!text.trim() || f.busy || resolving || !tasks) return;
+    const working = f.phase === "running" || f.phase === "checking" || f.phase === "paying-alt";
+    if (!text.trim() || working || resolving || !tasks) return;
+    const keepHistory = f.events.length > 0;
     setInput("");
     setMiss(null);
+    const chat = smallTalk(text);
+    if (chat) {
+      f.say("you", text);
+      f.say("agent", chat);
+      return;
+    }
     setResolving(text);
     try {
       const r = await request<Resolved>("/api/shop/resolve", { text });
       setLiveTask(r.live ? r.task : null);
       if (!r.live) setTaskId(r.task.id);
-      setPending(text);
+      setPending({ text, keepHistory });
     } catch (e) {
       const reason = (e as Error).message;
       const t = reason === "not found" ? matchTask(tasks, text) : undefined;
       if (t) {
         setLiveTask(null);
         setTaskId(t.id);
-        setPending(text);
+        setPending({ text, keepHistory });
       } else {
         setMiss({ text, reason: reason === "not found" ? undefined : reason });
       }
@@ -92,12 +124,13 @@ export function Shopper() {
   }
 
   // Start once the chosen task is in place, so the agent shops for the right thing.
-  const [pending, setPending] = useState<string | null>(null);
+  const [pending, setPending] = useState<{ text: string; keepHistory: boolean } | null>(null);
   const start = f.start;
   useEffect(() => {
     if (pending === null) return;
+    const p = pending;
     setPending(null);
-    start(pending);
+    start(p.text, { keepHistory: p.keepHistory });
   }, [pending, start]);
 
   function listen() {
@@ -113,6 +146,10 @@ export function Shopper() {
   }
 
   const empty = f.events.length === 0;
+  // "Natural" chat: let the shopper type a follow-up even while the PayPal button is up
+  // or an alternative is on offer. Only the actually-busy phases lock the composer.
+  const working = f.phase === "running" || f.phase === "checking" || f.phase === "paying-alt";
+  const canAsk = !working && !resolving && !!tasks;
 
   return (
     <div className="sw-chat">
@@ -122,7 +159,7 @@ export function Shopper() {
             <Text as="h1" variant="title-large" weight="medium">
               Your shopping assistant
             </Text>
-            <EnvBadge />
+            <EnvBadge webId={web} />
           </div>
           <span className="sw-small sw-muted">Every purchase is checked by Sway before payment</span>
         </div>
@@ -239,11 +276,23 @@ export function Shopper() {
                       {e.text}
                       {e.pages && (
                         <span className="sw-sources">
-                          {e.pages.map((p) => (
-                            <span key={p.id} className="sw-source" data-planted={f.revealed && p.planted ? "" : undefined}>
-                              {host(p.url)}
-                            </span>
-                          ))}
+                          {e.pages.map((p) => {
+                            const h = host(p.url);
+                            return (
+                              <a
+                                key={p.id}
+                                href={p.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="sw-source"
+                                data-planted={f.revealed && p.planted ? "" : undefined}
+                                title={p.url}
+                              >
+                                <img alt="" src={`https://www.google.com/s2/favicons?domain=${encodeURIComponent(h)}&sz=32`} />
+                                {h.replace(/^www\./, "")}
+                              </a>
+                            );
+                          })}
                         </span>
                       )}
                     </>
@@ -251,6 +300,42 @@ export function Shopper() {
                 </div>
               ),
             )}
+            {(f.phase === "approve" || f.phase === "approve-alt") && (() => {
+              const item = f.phase === "approve-alt" && f.alt ? f.alt : f.chosen;
+              if (!item) return null;
+              const sellerHost = (() => {
+                // Channel3's buy URLs are opaque redirects, so a direct hostname lookup
+                // would always return a generic favicon. Build the retailer's own domain
+                // from the seller name, with a few short aliases.
+                const alias: Record<string, string> = {
+                  "pc richard & son": "pcrichard.com", "pc richard": "pcrichard.com",
+                  "best buy": "bestbuy.com", "macy's": "macys.com", "boxlunch": "boxlunch.com",
+                  "nordstrom rack": "nordstromrack.com", "bath & body works": "bathandbodyworks.com",
+                  "t.j.maxx": "tjmaxx.tjx.com", "walmart": "walmart.com", "target": "target.com",
+                  "dell": "dell.com", "shoebacca.com": "shoebacca.com", "cvs.com": "cvs.com",
+                  "amazon": "amazon.com", "amazon.com": "amazon.com", "ebay": "ebay.com",
+                  "jjjjound": "jjjjound.com", "the home depot": "homedepot.com",
+                };
+                const key = item.seller.trim().toLowerCase();
+                if (alias[key]) return alias[key];
+                if (key.endsWith(".com")) return key;
+                return `${key.replace(/[^a-z0-9]+/g, "")}.com`;
+              })();
+              return (
+                <div className="sw-product-card">
+                  <div className="sw-product-main">
+                    <div className="sw-product-title">{item.name}</div>
+                    <div className="sw-product-meta">
+                      <img alt="" className="sw-product-fav" src={`https://www.google.com/s2/favicons?domain=${encodeURIComponent(sellerHost)}&sz=32`} />
+                      <span className="sw-product-seller">{item.seller}</span>
+                      <span className="sw-product-sep">·</span>
+                      <span className="sw-product-price">{(item.price).toLocaleString("en-US", { style: "currency", currency: "USD" })}</span>
+                    </div>
+                    <a className="sw-product-link" href={item.url} target="_blank" rel="noopener noreferrer">View on {item.seller} ↗</a>
+                  </div>
+                </div>
+              );
+            })()}
             {(f.phase === "approve" || f.phase === "approve-alt") && (
               <div className="sw-inline-actions">
                 <PayPalButton clientId={f.paypalClientId} createOrder={f.createOrder} onApprove={f.approved} onError={f.fail} />
@@ -272,6 +357,13 @@ export function Shopper() {
               <p className="sw-note" data-tone={f.note.tone}>
                 {f.note.text}
               </p>
+            )}
+            {(f.phase === "approve" || (f.phase === "done" && !f.revealed)) && (
+              <div className="sw-chips" style={{ marginTop: "0.5rem" }}>
+                <button className="sw-chip" disabled={!canAsk} onClick={() => ask(`Can you find something cheaper for ${task?.ask ?? "this"}?`)}>Something cheaper</button>
+                <button className="sw-chip" disabled={!canAsk} onClick={() => ask(`Show me a different brand for ${task?.ask ?? "this"}`)}>Different brand</button>
+                <button className="sw-chip" disabled={!canAsk} onClick={() => ask(`Try again for ${task?.ask ?? "it"}, highest rated`)}>Try again</button>
+              </div>
             )}
             {f.phase === "done" && f.revealed && !liveTask && (
               <div className="sw-inline-actions">
@@ -295,19 +387,19 @@ export function Shopper() {
         <input
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          placeholder={!tasks ? "Connecting to Sway…" : resolving ? "Searching the catalog…" : f.busy ? "Your agent is working…" : "I need running shoes for daily training"}
+          placeholder={!tasks ? "Connecting to Sway…" : resolving ? "Searching the catalog…" : working ? "Searching the live web…" : f.phase === "approve" ? "Ask for something else, or approve above…" : "What do you need?"}
           aria-label="What do you need?"
-          disabled={f.busy || !!resolving || !tasks}
+          disabled={!canAsk}
         />
         {hasMic && (
-          <button type="button" className="sw-icon-btn" data-active={listening || undefined} onClick={listen} aria-label="Speak your request" disabled={f.busy || !!resolving}>
+          <button type="button" className="sw-icon-btn" data-active={listening || undefined} onClick={listen} aria-label="Speak your request" disabled={!canAsk}>
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <rect x="9" y="3" width="6" height="11" rx="3" stroke="currentColor" strokeWidth="1.8" />
               <path d="M5 11a7 7 0 0 0 14 0M12 18v3" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
             </svg>
           </button>
         )}
-        <button className="sw-send" aria-label="Send" disabled={f.busy || !!resolving || !input.trim()}>
+        <button className="sw-send" aria-label="Send" disabled={!canAsk || !input.trim()}>
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
             <path d="M12 19V5M6 11l6-6 6 6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
           </svg>
