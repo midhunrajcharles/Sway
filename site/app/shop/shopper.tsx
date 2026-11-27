@@ -29,12 +29,6 @@ function smallTalk(text: string): string | null {
     return "I’m your shopping agent. Tell me what you’re after and a budget, and I’ll search the live web, pick one, and Sway checks the pages I read before you pay.";
   if (/^(your name|who made (you|u)|what('?s| is) your name)$/.test(raw))
     return "I’m Sway’s shopping agent. Tell me what you need and I’ll find it.";
-  // Safety net: a very short message with no shopping verb / product-ish noun and no number
-  // is almost certainly chit-chat, not a product search. Reply gently instead of bing-ing it.
-  const words = raw.match(/[a-z]+/g) ?? [];
-  const shoppingHint = /\b(buy|get|need|want|find|shop|for|under|cheap|best|review|price|\$\d|size)\b|\d/.test(raw);
-  if (words.length <= 3 && !shoppingHint)
-    return "I didn’t catch what you’re shopping for. Tell me the thing you want — e.g. “running shoes under $100” or “a coffee grinder”.";
   return null;
 }
 
